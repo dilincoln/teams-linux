@@ -10,15 +10,28 @@ import {
   shell,
   ipcMain,
   desktopCapturer,
+  webContents,
 } from "electron";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { openAlertWindows } from "./alert-windows.js";
+import { pickScreenSource } from "./screen-picker.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ICON = path.join(here, "assets", "icon.png");
+const WINDOWS = process.platform === "win32";
+
+if (WINDOWS) {
+  // Ties the notifications and the taskbar button to the installed shortcut ("appId" in package.json).
+  app.setAppUserModelId("br.com.diego.teams-linux");
+  // Otherwise Chromium stops rendering a window covered by others, and the accounts with it.
+  app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+  // Hides the default menu bar of the sign-in popups; its shortcuts keep working.
+  app.on("browser-window-created", (_e, popup) => popup.setMenuBarVisibility(false));
+}
 
 const KIND_URL = {
   work: "https://teams.microsoft.com/v2/",
@@ -55,6 +68,19 @@ const PAGE_CSS = `
   background: #d92c2c; color: #fff; font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
 }
 #teams-linux-switcher .tls-badge[hidden] { display: none; }
+#teams-linux-mute {
+  position: fixed; top: 4px; right: 96px; z-index: 2147483647;
+  display: flex; align-items: center; gap: 6px; box-sizing: border-box;
+  height: 40px; padding: 0 8px; border-radius: 6px;
+  font: 600 12px/1 "Segoe UI", system-ui, "Noto Sans", sans-serif;
+  -webkit-app-region: no-drag; cursor: pointer; user-select: none;
+}
+#teams-linux-mute:hover { background: rgba(128, 128, 128, 0.2); }
+#teams-linux-mute:focus-visible { outline: 2px solid #7f85f5; outline-offset: -2px; }
+#teams-linux-mute svg { flex: none; opacity: 0.75; }
+#teams-linux-mute.tlmu-on { color: #f7b23b !important; }
+#teams-linux-mute.tlmu-on svg { opacity: 1; }
+#teams-linux-mute .tlmu-until:empty { display: none; }
 #teams-linux-next-meeting {
   position: fixed; top: 4px; right: 135px; z-index: 2147483647;
   display: flex; align-items: center; gap: 7px; box-sizing: border-box;
@@ -100,7 +126,7 @@ const DEFAULT_SETTINGS = {
   keepActiveDays: [0, 1, 2, 3, 4, 5, 6], // days of the week it applies (0 = Sunday)
   keepActiveRanges: [], // [{ from: "08:00", to: "12:00" }, …] (none = all day)
   sound: true, // play a sound with notifications (KDE plays none for apps without a .notifyrc)
-  soundName: "ocean/message-new-instant",
+  soundName: WINDOWS ? "windows/Windows Notify Messaging" : "ocean/message-new-instant",
   meetingAlerts: [5], // fullscreen alerts, each N minutes before a meeting (empty = off)
   showNextMeeting: true, // next meeting in the Teams header
 };
@@ -109,8 +135,20 @@ const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 // The fullscreen alert repeats the sound until it is closed, this long after each play.
 const ALERT_SOUND_GAP = 1500;
 
-// System sounds offered in the settings: "theme/name" in /usr/share/sounds/<theme>/stereo.
-const SOUNDS = [
+// System sounds offered in the settings: "theme/name" in /usr/share/sounds/<theme>/stereo or, on
+// Windows, "windows/name" in C:\Windows\Media.
+const WINDOWS_SOUNDS = [
+  ["windows/Windows Notify Messaging", "Message"],
+  ["windows/Windows Notify System Generic", "Notice"],
+  ["windows/Windows Notify Email", "Email"],
+  ["windows/Windows Notify Calendar", "Calendar"],
+  ["windows/chimes", "Chimes"],
+  ["windows/chord", "Chord"],
+  ["windows/ding", "Ding"],
+  ["windows/notify", "Notify"],
+  ["windows/tada", "Tada"],
+];
+const LINUX_SOUNDS = [
   ["ocean/message-new-instant", "Message (Ocean)"],
   ["ocean/message-contact-in", "Contact (Ocean)"],
   ["ocean/message-attention", "Attention (Ocean)"],
@@ -121,10 +159,14 @@ const SOUNDS = [
   ["freedesktop/message", "Notice (Freedesktop)"],
   ["freedesktop/bell", "Bell (Freedesktop)"],
   ["freedesktop/complete", "Complete (Freedesktop)"],
-]
+];
+const SOUNDS = (WINDOWS ? WINDOWS_SOUNDS : LINUX_SOUNDS)
   .map(([id, label]) => {
     const [theme, name] = id.split("/");
-    return { id, label, file: `/usr/share/sounds/${theme}/stereo/${name}.oga` };
+    const file = WINDOWS
+      ? path.join(process.env.SystemRoot ?? "C:\\Windows", "Media", `${name}.wav`)
+      : `/usr/share/sounds/${theme}/stereo/${name}.oga`;
+    return { id, label, file };
   })
   .filter((sound) => fs.existsSync(sound.file));
 
@@ -139,7 +181,7 @@ function loadConfig() {
     if (!saved.settings.meetingAlerts) settings.meetingAlerts = settings.meetingAlert === null ? [] : [settings.meetingAlert];
     delete settings.meetingAlert;
   }
-  return { accounts: [], active: null, bounds: null, ...saved, settings };
+  return { accounts: [], active: null, bounds: null, muteUntil: null, ...saved, settings };
 }
 
 function saveConfig() {
@@ -194,6 +236,7 @@ function snapshot() {
     active: config.active,
     unread: Object.fromEntries(unread),
     settings: config.settings,
+    mutedUntil: mutedUntil(),
     sounds: SOUNDS.map(({ id, label }) => ({ id, label })),
     loading: loading ? { ready: [...ready], timedOut: [...timedOut], current: warming } : null,
   };
@@ -209,7 +252,7 @@ function sendSwitcherState(id) {
   const acct = account(id);
   if (!acct) return;
   const others = config.accounts.filter((a) => a.id !== id).reduce((sum, a) => sum + (unread.get(a.id) ?? 0), 0);
-  views.get(id)?.webContents.send("switcher-state", { name: acct.name, color: acct.color, others });
+  views.get(id)?.webContents.send("switcher-state", { name: acct.name, color: acct.color, others, mutedUntil: mutedUntil() });
 }
 
 // ---------------------------------------------------------------------------
@@ -313,10 +356,12 @@ function refreshIndicators() {
   const title = `${total > 0 ? `(${total}) ` : ""}Teams${name ? ` — ${name}` : ""}`;
   win?.setTitle(title);
   if (tray) {
-    tray.setToolTip(total > 0 ? `Teams — ${total} unread` : "Teams");
+    const muted = mutedUntil() ? ` (muted until ${clockTime(mutedUntil())})` : "";
+    tray.setToolTip(`${total > 0 ? `Teams — ${total} unread` : "Teams"}${muted}`);
     tray.setImage(total > 0 ? badgedIcon() : trayIcon());
   }
-  app.setBadgeCount(total);
+  if (WINDOWS) win?.setOverlayIcon(total > 0 ? dotIcon() : null, total > 0 ? `${total} unread` : "");
+  else app.setBadgeCount(total);
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +370,7 @@ function refreshIndicators() {
 
 let trayIconCache;
 let badgedIconCache;
+let dotIconCache;
 
 function trayIcon() {
   trayIconCache ??= nativeImage.createFromPath(ICON).resize({ width: 32, height: 32 });
@@ -336,10 +382,19 @@ function badgedIcon() {
   if (badgedIconCache) return badgedIconCache;
   const base = trayIcon();
   const { width, height } = base.getSize();
-  const bitmap = Buffer.from(base.toBitmap()); // BGRA
   const r = Math.min(width, height) * 0.24;
-  const cx = width - r - 1;
-  const cy = r + 1;
+  badgedIconCache = withDot(Buffer.from(base.toBitmap()), width, height, width - r - 1, r + 1, r);
+  return badgedIconCache;
+}
+
+/** Just the dot: goes over the taskbar button on Windows. */
+function dotIcon() {
+  dotIconCache ??= withDot(Buffer.alloc(16 * 16 * 4), 16, 16, 8, 8, 6);
+  return dotIconCache;
+}
+
+/** Paints a red dot on a BGRA bitmap. */
+function withDot(bitmap, width, height, cx, cy, r) {
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       if (Math.hypot(x + 0.5 - cx, y + 0.5 - cy) <= r) {
@@ -351,8 +406,7 @@ function badgedIcon() {
       }
     }
   }
-  badgedIconCache = nativeImage.createFromBitmap(bitmap, { width, height });
-  return badgedIconCache;
+  return nativeImage.createFromBitmap(bitmap, { width, height });
 }
 
 // ---------------------------------------------------------------------------
@@ -374,9 +428,17 @@ function setupSession(ses) {
   ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
   ses.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
 
-  // Screen sharing: on Wayland, getSources opens the system picker (portal).
+  // Screen sharing: on Wayland, getSources opens the system picker (portal). Windows has none.
   ses.setDisplayMediaRequestHandler(
-    (_request, callback) => {
+    (request, callback) => {
+      if (WINDOWS) {
+        const meeting = request.frame && meetingWindows.get(webContents.fromFrame(request.frame));
+        pickScreenSource(meeting?.win ?? win)
+          .catch(() => null)
+          .then((source) => callback(source ? { video: source } : null)) // null: the user said no
+          .catch((err) => console.error("screen sharing:", err));
+        return;
+      }
       desktopCapturer
         .getSources({ types: ["screen", "window"] })
         .then((sources) => callback(sources.length ? { video: sources[0] } : {}))
@@ -392,6 +454,7 @@ function setupSession(ses) {
         title: state === "completed" ? "Download complete" : "Download failed",
         body: path.basename(item.getSavePath()),
         icon: ICON,
+        silent: WINDOWS,
       }).show();
     });
   });
@@ -428,7 +491,7 @@ function createTeamsView(acct) {
       contextIsolation: true,
       sandbox: true,
       // Microsoft's pages ask for Segoe UI/Helvetica; without them the default is a serif font.
-      defaultFontFamily: { standard: "Noto Sans", sansSerif: "Noto Sans" },
+      defaultFontFamily: WINDOWS ? { standard: "Segoe UI", sansSerif: "Segoe UI" } : { standard: "Noto Sans", sansSerif: "Noto Sans" },
       // No throttling for background accounts, so notifications and presence stay current.
       backgroundThrottling: false,
     },
@@ -527,6 +590,13 @@ ipcMain.on("open-accounts-menu", (e) => {
   ui.webContents.send("open-menu");
 });
 
+// Click on the in-page mute button: opens the mute options anchored under it (`right` is its
+// distance from the right edge of the window).
+ipcMain.on("open-mute-menu", (e, right) => {
+  if (dialogOpen || ![...views.values()].some((v) => v.webContents === e.sender)) return;
+  ui.webContents.send("open-mute-menu", Math.max(0, Number(right) || 0));
+});
+
 ipcMain.on("dialog-open", (e, open) => {
   if (!fromUi(e)) return;
   dialogOpen = open;
@@ -615,6 +685,10 @@ const liveNotifications = new Set(); // without a reference, the click can be lo
 const lastNotification = new Map(); // account id -> { title, body } (for reminders)
 
 let lastSoundAt = 0;
+const soundDone = []; // Windows: callbacks of the sounds the local page is playing
+ipcMain.on("sound-done", (e) => {
+  if (fromUi(e)) for (const finish of soundDone.splice(0)) finish();
+});
 
 /**
  * Plays a system sound; several notifications at once sound only once. `onDone` runs when it
@@ -629,6 +703,12 @@ function playSound(id = config.settings.soundName, { force = false, onDone } = {
     if (!done) onDone?.();
     done = true;
   };
+  if (WINDOWS) {
+    // No command-line player there: the local page plays it.
+    soundDone.push(finish);
+    ui.webContents.send("play-sound", pathToFileURL(sound.file).href);
+    return;
+  }
   const play = (cmd, fallback) =>
     spawn(cmd, [sound.file], { stdio: "ignore" })
       .on("error", () => (fallback ? fallback() : finish()))
@@ -638,11 +718,13 @@ function playSound(id = config.settings.soundName, { force = false, onDone } = {
 }
 
 function showNotification(accountId, title, body, onClick) {
+  if (mutedUntil()) return;
   const name = account(accountId)?.name;
   const notification = new Notification({
     title: config.accounts.length > 1 && name ? `${title} · ${name}` : title,
     body,
     icon: ICON,
+    silent: WINDOWS, // Windows adds its own sound; the app plays the one from the settings
   });
   liveNotifications.add(notification);
   notification.on("click", () => {
@@ -660,6 +742,53 @@ ipcMain.on("notify", (e, { id: notificationId, title, body }) => {
   const [accountId] = entry;
   lastNotification.set(accountId, { title, body });
   showNotification(accountId, title, body, () => e.sender.send("notification-click", notificationId));
+});
+
+// ---------------------------------------------------------------------------
+// Mute: no notifications, reminders or their sound until a given time
+// ---------------------------------------------------------------------------
+
+const MUTE_OPTIONS = [15, 30, 60, 120, 240, 480]; // minutes
+const MUTE_MORNING = 8; // "until tomorrow" ends at this hour
+let muteTimer = null;
+
+/** When the mute ends (ms), or null when notifications are on. */
+const mutedUntil = () => (config.muteUntil > Date.now() ? config.muteUntil : null);
+
+const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** `option`: minutes from now, "tomorrow" (next morning) or 0 to unmute. */
+function muteEnd(option) {
+  if (option === "tomorrow") {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    d.setHours(MUTE_MORNING, 0, 0, 0);
+    return d.getTime();
+  }
+  return MUTE_OPTIONS.includes(option) ? Date.now() + option * 60_000 : null;
+}
+
+function setMute(until) {
+  config.muteUntil = until;
+  saveConfig();
+  applyMute();
+}
+
+/** Schedules the end of the mute and updates the header buttons and the tray. */
+function applyMute() {
+  clearTimeout(muteTimer);
+  const until = mutedUntil();
+  // setTimeout overflows past ~24.8 days; no option gets near it.
+  muteTimer = until ? setTimeout(() => setMute(null), until - Date.now()) : null;
+  emitState();
+  refreshIndicators();
+  updateTrayMenu();
+}
+
+const muteLabel = (minutes) => (minutes < 60 ? `For ${minutes} minutes` : minutes === 60 ? "For 1 hour" : `For ${minutes / 60} hours`);
+
+ipcMain.on("mute", (e, option) => {
+  if (fromUi(e)) setMute(muteEnd(option));
 });
 
 // ---------------------------------------------------------------------------
@@ -762,7 +891,7 @@ const calendars = new Map(); // account id -> Graph events (from the preload)
 const alerted = new Set(); // alerts already shown ("account:id:start:minutes")
 const snoozed = new Map(); // meeting -> time to alert again
 let lastNextMeeting = null;
-let alertProcess = null; // alert-process.js while the alert is showing
+let alertUi = null; // { update(data) } while the alert is showing
 let currentAlert = null;
 let alertSoundTimer = null;
 
@@ -841,45 +970,62 @@ function checkMeetingAlerts() {
 function loopAlertSound() {
   clearTimeout(alertSoundTimer);
   alertSoundTimer = null;
-  if (!alertProcess || !config.settings.sound) return;
+  if (!alertUi || !config.settings.sound) return;
   playSound(undefined, {
     force: true,
     onDone: () => {
-      if (alertProcess && !alertSoundTimer) alertSoundTimer = setTimeout(loopAlertSound, ALERT_SOUND_GAP);
+      if (alertUi && !alertSoundTimer) alertSoundTimer = setTimeout(loopAlertSound, ALERT_SOUND_GAP);
     },
   });
 }
 
 /**
- * The alert runs in its own process (alert-process.js) under XWayland, so it can open a
+ * Linux: the alert runs in its own process (alert-process.js) under XWayland, so it can open a
  * fullscreen window on every monitor; this process can't, because on Wayland the compositor
- * picks the monitor. A new alert while one is showing just updates it.
+ * picks the monitor.
  */
+function startAlertProcess() {
+  const args = [...(app.isPackaged ? [] : [app.getAppPath()]), "--meeting-alert", "--ozone-platform=x11"];
+  const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
+  readline.createInterface({ input: child.stdout }).on("line", (line) => {
+    try {
+      const message = JSON.parse(line);
+      if (message.type === "action") alertAction(message.action);
+    } catch {}
+  });
+  child.on("error", (err) => console.error("meeting alert:", err));
+  const started = { update: (data) => child.stdin.write(`${JSON.stringify({ type: "alert", data })}\n`) };
+  // "close" (not "exit"): only after the last stdout line, with the action, has been read.
+  child.on("close", () => {
+    if (alertUi === started) alertClosed();
+  });
+  return started;
+}
+
+/** Windows: the app itself can open a window on every monitor. */
+function startAlertWindows() {
+  return openAlertWindows((action) => {
+    alertAction(action);
+    alertClosed();
+  });
+}
+
+function alertClosed() {
+  alertUi = null;
+  currentAlert = null;
+  clearTimeout(alertSoundTimer);
+  alertSoundTimer = null;
+}
+
+/** A new alert while one is showing just updates it. */
 function showMeetingAlert(meeting) {
   currentAlert = meeting;
   const data = { ...describe(meeting), canJoin: !!meeting.joinUrl, canSnooze: Date.now() < meeting.start - 30_000 };
-  if (!alertProcess) {
-    const args = [...(app.isPackaged ? [] : [app.getAppPath()]), "--meeting-alert", "--ozone-platform=x11"];
-    const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
-    alertProcess = child;
-    readline.createInterface({ input: child.stdout }).on("line", (line) => {
-      try {
-        const message = JSON.parse(line);
-        if (message.type === "action") alertAction(message.action);
-      } catch {}
-    });
-    child.on("error", (err) => console.error("meeting alert:", err));
-    // "close" (not "exit"): only after the last stdout line, with the action, has been read.
-    child.on("close", () => {
-      if (alertProcess !== child) return;
-      alertProcess = null;
-      currentAlert = null;
-      clearTimeout(alertSoundTimer);
-      alertSoundTimer = null;
-    });
+  if (!alertUi) {
+    alertUi = WINDOWS ? startAlertWindows() : startAlertProcess();
     loopAlertSound();
   }
-  alertProcess.stdin.write(`${JSON.stringify({ type: "alert", data })}\n`);
+  alertUi.update(data);
 }
 
 function alertAction(action) {
@@ -926,6 +1072,7 @@ function openMeetingWindow(accountId, view) {
     title: `Meeting — ${account(accountId)?.name ?? "Teams"}`,
     backgroundColor: "#1f1f1f",
   });
+  if (WINDOWS) meetingWin.setMenuBarVisibility(false);
   meetingWin.contentView.addChildView(view);
   const fit = () => {
     const bounds = meetingWin.getContentBounds();
@@ -997,12 +1144,13 @@ function createWindow() {
     ...bounds,
     minWidth: 720,
     minHeight: 480,
-    frame: false,
+    frame: WINDOWS, // Windows users expect the minimize/maximize/close buttons
     show: false,
     icon: ICON,
     title: "Teams",
     backgroundColor: "#1f1f1f",
   });
+  if (WINDOWS) win.setMenuBarVisibility(false);
   if (config.maximized) win.maximize();
 
   ui = new WebContentsView({
@@ -1010,6 +1158,9 @@ function createWindow() {
       preload: path.join(here, "preload-ui.cjs"),
       contextIsolation: true,
       sandbox: true,
+      // Plays the notification sounds on Windows, usually while hidden and never clicked.
+      autoplayPolicy: "no-user-gesture-required",
+      backgroundThrottling: !WINDOWS,
     },
   });
   ui.setBackgroundColor("#00000000");
@@ -1043,16 +1194,32 @@ function createWindow() {
   if (!startHidden || loading) win.show();
 }
 
-function createTray() {
-  tray = new Tray(trayIcon());
-  tray.setToolTip("Teams");
+function updateTrayMenu() {
+  if (!tray) return;
+  const until = mutedUntil();
+  const mute = until
+    ? { label: `Unmute (muted until ${clockTime(until)})`, click: () => setMute(null) }
+    : {
+        label: "Mute notifications",
+        submenu: [
+          ...MUTE_OPTIONS.map((minutes) => ({ label: muteLabel(minutes), click: () => setMute(muteEnd(minutes)) })),
+          { label: "Until tomorrow", click: () => setMute(muteEnd("tomorrow")) },
+        ],
+      };
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: "Show Teams", click: showWindow },
+      mute,
       { type: "separator" },
       { label: "Quit", click: () => { quitting = true; app.quit(); } },
     ]),
   );
+}
+
+function createTray() {
+  tray = new Tray(trayIcon());
+  tray.setToolTip("Teams");
+  updateTrayMenu();
   tray.on("click", () => (win.isVisible() && win.isFocused() ? win.hide() : showWindow()));
 }
 
@@ -1072,4 +1239,5 @@ app.whenReady().then(() => {
     console.error("tray unavailable:", err);
     tray = null;
   }
+  applyMute();
 });

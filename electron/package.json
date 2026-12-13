@@ -2,7 +2,7 @@
   "name": "teams-linux",
   "productName": "Teams",
   "version": "0.4.3",
-  "description": "Microsoft Teams (web) for Linux with multiple accounts",
+  "description": "Microsoft Teams (web) with multiple accounts",
   "homepage": "https://github.com/dilincoln/teams-linux",
   "desktopName": "teams-linux.desktop",
   "private": true,
@@ -10,7 +10,8 @@
   "main": "entry.js",
   "scripts": {
     "start": "./node_modules/electron/dist/electron .",
-    "build": "electron-builder --linux pacman"
+    "build": "electron-builder --linux pacman",
+    "build:win": "electron-builder --win nsis --x64"
   },
   "devDependencies": {
     "electron": "^44.9.0",
@@ -27,6 +28,8 @@
       "entry.js",
       "main.js",
       "alert-process.js",
+      "alert-windows.js",
+      "screen-picker.js",
       "preload-*.cjs",
       "ui/**",
       "assets/**",
@@ -53,6 +56,15 @@
           "Icon": "/opt/Teams/resources/teams-linux.png"
         }
       }
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "assets/icons/512x512.png"
+    },
+    "nsis": {
+      "artifactName": "teams-setup-${version}.${ext}"
     },
     "pacman": {
       "depends": [

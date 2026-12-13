@@ -20,6 +20,7 @@ ipcRenderer.on("keep-active", (_event, on) => {
 ipcRenderer.on("meeting-window", () => {
   meetingWindow = true;
   switcher?.remove();
+  muteEl?.remove();
   nextMeetingEl?.remove();
 });
 // From the page (see below): whether a call is connected.
@@ -34,13 +35,34 @@ contextBridge.exposeInMainWorld("__teamsLinux", {
 // Account button pinned to the top-left corner, in place of Teams' app launcher and sidebar
 // toggle (the CSS that hides them comes from the main process).
 const TEAMS_HOSTS = /(^|\.)(teams\.microsoft\.com|teams\.cloud\.microsoft|teams\.live\.com)$/;
-let switcherState = null; // { name, color, others }
+let switcherState = null; // { name, color, others, mutedUntil }
 let switcher = null;
 
 function el(tag, className) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   return node;
+}
+
+const BELL = ["M8 1.6a4 4 0 0 0-4 4v2.6l-1.2 2.2a.6.6 0 0 0 .5.9h9.4a.6.6 0 0 0 .5-.9L12 8.2V5.6a4 4 0 0 0-4-4z", "M6.3 13a1.8 1.8 0 0 0 3.4 0"];
+const SLASH = "M2 2l12 12";
+
+function bellIcon(slashed = false) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  for (const d of slashed ? [...BELL, SLASH] : BELL) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.3");
+    path.setAttribute("stroke-linejoin", "round");
+    path.setAttribute("stroke-linecap", "round");
+    svg.append(path);
+  }
+  return svg;
 }
 
 function buildSwitcher() {
@@ -55,20 +77,7 @@ function buildSwitcher() {
   avatar.append(el("span", "tls-initial"));
   // Bell with the other accounts' unread count (Teams already shows the open account's).
   const bell = el("span", "tls-bell");
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("width", "16");
-  svg.setAttribute("height", "16");
-  for (const d of ["M8 1.6a4 4 0 0 0-4 4v2.6l-1.2 2.2a.6.6 0 0 0 .5.9h9.4a.6.6 0 0 0 .5-.9L12 8.2V5.6a4 4 0 0 0-4-4z", "M6.3 13a1.8 1.8 0 0 0 3.4 0"]) {
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", d);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "currentColor");
-    path.setAttribute("stroke-width", "1.3");
-    path.setAttribute("stroke-linejoin", "round");
-    svg.append(path);
-  }
-  bell.append(svg, el("span", "tls-badge"));
+  bell.append(bellIcon(), el("span", "tls-badge"));
   root.append(avatar, el("span", "tls-name"), bell);
 
   const open = () => ipcRenderer.send("open-accounts-menu");
@@ -103,6 +112,52 @@ function mountSwitcher() {
   // Outside <body>, so Teams' React doesn't remove it.
   if (!switcher.isConnected) document.documentElement.append(switcher);
   renderSwitcher();
+  mountMute();
+}
+
+// ---- Mute button, right next to the Teams buttons in the top-right corner ----
+const HEADER_GAP = 8;
+let muteEl = null;
+let muteSlashed = null;
+
+function buildMute() {
+  const root = el("div");
+  root.id = "teams-linux-mute";
+  root.setAttribute("role", "button");
+  root.setAttribute("aria-haspopup", "menu");
+  root.tabIndex = 0;
+  root.append(el("span", "tlmu-icon"), el("span", "tlmu-until"));
+  const open = () => ipcRenderer.send("open-mute-menu", window.innerWidth - root.getBoundingClientRect().right);
+  root.addEventListener("click", open);
+  root.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    open();
+  });
+  return root;
+}
+
+/** Right edge for what goes left of the Teams buttons ("…" and the profile picture). */
+function headerRight() {
+  const corner = document.querySelector('[data-tid="more-options-header"]');
+  return corner ? window.innerWidth - corner.getBoundingClientRect().left + HEADER_GAP : HEADER_GAP;
+}
+
+function mountMute() {
+  muteEl ??= buildMute();
+  if (!muteEl.isConnected) document.documentElement.append(muteEl);
+  const until = switcherState?.mutedUntil ?? null;
+  if (muteSlashed !== !!until) {
+    muteSlashed = !!until;
+    muteEl.querySelector(".tlmu-icon").replaceChildren(bellIcon(muteSlashed));
+  }
+  muteEl.classList.toggle("tlmu-on", !!until);
+  muteEl.querySelector(".tlmu-until").textContent = until ? `until ${clock(until)}` : "";
+  muteEl.title = until ? `Notifications muted until ${clock(until)}` : "Mute notifications";
+  muteEl.setAttribute("aria-label", muteEl.title);
+  muteEl.style.right = `${Math.round(headerRight())}px`;
+  if (switcher) muteEl.style.color = switcher.style.color;
+  renderNextMeeting();
 }
 
 ipcRenderer.on("switcher-state", (_event, state) => {
@@ -207,8 +262,7 @@ window.addEventListener("DOMContentLoaded", () => {
 });
 ipcRenderer.on("calendar-refresh", () => fetchCalendar());
 
-// ---- Next meeting in the header, left of the Teams buttons in the top-right corner ----
-const NEXT_MEETING_GAP = 8;
+// ---- Next meeting in the header, left of the mute button ----
 let nextMeeting = null; // { subject, start, end, color, account } (from all accounts)
 let nextMeetingEl = null;
 
@@ -247,8 +301,7 @@ function renderNextMeeting() {
   nextMeetingEl.classList.toggle("tlm-now", when === "now");
   nextMeetingEl.classList.toggle("tlm-soon", when !== "now" && minutes <= 10);
 
-  const corner = document.querySelector('[data-tid="more-options-header"]');
-  const right = corner ? window.innerWidth - corner.getBoundingClientRect().left + NEXT_MEETING_GAP : NEXT_MEETING_GAP;
+  const right = muteEl?.isConnected ? window.innerWidth - muteEl.getBoundingClientRect().left + HEADER_GAP : headerRight();
   nextMeetingEl.style.right = `${Math.round(right)}px`;
   if (switcherState) nextMeetingEl.style.color = switcher?.style.color || "";
 }
@@ -258,7 +311,7 @@ ipcRenderer.on("next-meeting", (_event, meeting) => {
   renderNextMeeting();
 });
 window.addEventListener("DOMContentLoaded", () => setInterval(renderNextMeeting, 15_000));
-window.addEventListener("resize", () => renderNextMeeting());
+window.addEventListener("resize", () => (muteEl?.isConnected ? mountMute() : renderNextMeeting()));
 
 // Replaces window.Notification (permission always granted) with a version that goes through
 // the main process, so a click opens the window on the right account.

@@ -99,6 +99,12 @@ button {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
 }
 
+/* Mute options: right below the mute button, on the right (`right` comes from the button). */
+#menu.mute-menu {
+  left: auto;
+  min-width: 200px;
+}
+
 .menu-item {
   display: flex;
   align-items: center;

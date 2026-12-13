@@ -6,7 +6,7 @@ const form = $("#account-form");
 const removeCard = $("#remove-card");
 const settingsCard = $("#settings-card");
 
-let state = { accounts: [], active: null, unread: {}, settings: {}, sounds: [] };
+let state = { accounts: [], active: null, unread: {}, settings: {}, mutedUntil: null, sounds: [] };
 // { mode: "add" | "edit" | "remove" | "settings", id?: string }
 let dialog = null;
 let selectedColor = COLORS[0];
@@ -16,6 +16,7 @@ let selectedColor = COLORS[0];
 const menuBackdrop = $("#menu-backdrop");
 const menu = $("#menu");
 let menuOpen = false;
+let muteMenuRight = null; // set while the dropdown shows the mute options instead of the accounts
 
 function menuItem({ label, onSelect, disabled = false, danger = false, check = false, color, count = 0 }) {
   const b = document.createElement("button");
@@ -57,7 +58,33 @@ function separator() {
   return hr;
 }
 
+const MUTE_OPTIONS = [
+  [15, "For 15 minutes"],
+  [30, "For 30 minutes"],
+  [60, "For 1 hour"],
+  [120, "For 2 hours"],
+  [240, "For 4 hours"],
+  [480, "For 8 hours"],
+  ["tomorrow", "Until tomorrow"],
+];
+
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function renderMuteMenu() {
+  const items = [];
+  if (state.mutedUntil) {
+    items.push(
+      menuItem({ label: `Muted until ${clock(state.mutedUntil)}`, disabled: true, onSelect: () => {} }),
+      menuItem({ label: "Unmute", onSelect: () => window.teams.mute(0) }),
+      separator(),
+    );
+  }
+  for (const [option, label] of MUTE_OPTIONS) items.push(menuItem({ label, onSelect: () => window.teams.mute(option) }));
+  menu.replaceChildren(...items);
+}
+
 function renderMenu() {
+  if (muteMenuRight !== null) return renderMuteMenu();
   const active = state.active;
   const items = state.accounts.map((a) =>
     menuItem({
@@ -82,8 +109,12 @@ function renderMenu() {
   menu.replaceChildren(...items);
 }
 
-function openMenu() {
+/** `muteRight`: opens the mute options at that distance from the right edge instead. */
+function openMenu(muteRight = null) {
   menuOpen = true;
+  muteMenuRight = muteRight;
+  menu.classList.toggle("mute-menu", muteRight !== null);
+  menu.style.right = muteRight !== null ? `${muteRight}px` : "";
   renderMenu();
   menuBackdrop.hidden = false;
   window.teams.setMenuOpen(true);
@@ -402,6 +433,16 @@ function renderLoading() {
 
 $("#loading-skip").addEventListener("click", () => window.teams.skipLoading());
 
+// ---- Sounds (Windows only: on Linux the main process runs a player) ----
+
+const player = new Audio();
+player.addEventListener("ended", () => window.teams.soundDone());
+window.teams.onPlaySound((url) => {
+  player.src = url;
+  // Replaced by another sound before it ended: that one reports.
+  player.play().catch((err) => err.name !== "AbortError" && window.teams.soundDone());
+});
+
 // ---- State ----
 
 function render() {
@@ -420,6 +461,11 @@ window.teams.onOpenMenu(() => {
   if (dialog) return;
   if (menuOpen) closeMenu();
   else openMenu();
+});
+window.teams.onOpenMuteMenu((right) => {
+  if (dialog) return;
+  if (menuOpen) closeMenu();
+  else openMenu(right);
 });
 window.teams.getState().then((s) => {
   state = s;
